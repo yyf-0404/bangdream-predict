@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import math
 import os
+import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
 from .cutoff_quality import QUALITY_VERSION, cutoff_digest
@@ -28,6 +29,13 @@ HHWX_BASE_URL = os.environ.get("HHWX_API_BASE_URL", "https://hhwx.org").rstrip("
 SOURCE_PRIORITY = {"bestdori": 0, "hhwx": 1, "starfx": 2}
 DEFAULT_STARFX_RELATIVE_TOLERANCE = 0.03
 DEFAULT_STARFX_ABSOLUTE_TOLERANCE = 5000
+
+
+def speedtracker_urls():
+    """Ordered live instances. Keep RANKING_API_BASE_URL as the single-instance default."""
+    configured = os.environ.get("SPEEDTRACKER_URLS", "").split(",")
+    urls = [url.strip().rstrip("/") for url in configured if url.strip()]
+    return list(dict.fromkeys(urls)) or [STARFX_BASE_URL]
 
 
 def cutoff_source_urls(server: int, event_id: int, tier: int) -> Dict[str, str]:
@@ -344,6 +352,45 @@ def fetch_and_merge_cutoffs(
             except Exception as exc:  # 单源失败不能阻断其他源
                 errors[source] = f"{type(exc).__name__}: {exc}"
 
+    return _process_responses(server, event_id, tier, start_at, end_at, urls, payloads, errors)
+
+
+def fetch_live_cutoffs(server, event_id, tier, *, start_at=None, end_at=None, fetch_json=None, now_ms=None):
+    """Use the first fresh tracker snapshot. Keep offline training's three-source union separate."""
+    from utils.http_utils import get_json_with_retry
+
+    now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+    # The game publishes its last observation at HH:59:59, the model grid ends at HH+1:00:00.
+    minimum = end_at - 1000 if end_at and now >= end_at else now - 45 * 60_000
+    query = urlencode({"server": server, "event": event_id, "tier": tier})
+    urls = {f"speedtracker_{i}": f"{base}/api/tracker/data?{query}"
+            for i, base in enumerate(speedtracker_urls(), 1)}
+    urls.update((name, url) for name, url in cutoff_source_urls(server, event_id, tier).items()
+                if name != "starfx" and url not in urls.values())
+    attempts = {}
+    selected = None
+    newest = -1  # Invalid responses rank below a confirmed empty result (0) and any observation.
+    for name, url in urls.items():
+        payloads, errors = {}, {}
+        try:
+            payloads[name] = fetch_json(url) if fetch_json else get_json_with_retry(
+                url, max_retries=1, timeout=(2, 5), allow_redirects=False)
+        except Exception as error:
+            errors[name] = str(error)
+        points, report = _process_responses(server, event_id, tier, start_at, end_at, [name], payloads, errors)
+        attempts.update(report["sources"])
+        latest = points[-1]["time"] if points else 0 if report["successful_sources"] else -1
+        if selected is None or latest > newest:
+            selected = points, report
+            newest = latest
+        if points and latest >= minimum:
+            break
+    points, report = selected
+    report["sources"] = attempts
+    return points, report
+
+
+def _process_responses(server, event_id, tier, start_at, end_at, urls, payloads, errors):
     normalized: Dict[str, List[dict]] = {}
     source_report = {}
     terminal_drop_report = {}

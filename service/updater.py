@@ -172,6 +172,7 @@ class DataUpdater:
                     server_list=[server],
                     tier_list=[tier],
                     force=True,
+                    prefer_tracker=True,
                 )
                 # The supplied event grid predates this download. Regenerate
                 # it (including peer ranks) before using a newer slice limit.
@@ -293,7 +294,7 @@ class DataUpdater:
 
         logger.info(f"Found {len(needed_events)} events with incomplete cache: "
                     f"{min(needed_events)} ~ {max(needed_events)}")
-        download_cutoffs(event_list=sorted(needed_events), force=True)
+        download_cutoffs(event_list=sorted(needed_events), force=True, prefer_tracker=True)
         seqs = generate_sequences(
             event_ids=sorted(needed_events),
             server_list=self.server_list,

@@ -81,7 +81,7 @@ class ConditionalForecasts:
         root = Path(raw.config.raw_dir) / '3' / str(eid)
         tiers = tier_list_for_event(3, eid)
         if active or any(not (root / f'{rank}.json').is_file() for rank in tiers):
-            raw.download_cutoffs(event_list=[eid], server_list=[3], force=active, max_workers=4)
+            raw.download_cutoffs(event_list=[eid], server_list=[3], force=active, max_workers=4, prefer_tracker=True)
         self.last_fetch[eid] = time.monotonic()
 
     def _history(self, event, series, last_issue):

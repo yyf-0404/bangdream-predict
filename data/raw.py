@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import List, Dict, Optional
 from utils.http_utils import get_json_with_retry, save_json
 from data.constants import *
-from data.cutoff_sources import fetch_and_merge_cutoffs
+from data.cutoff_sources import fetch_and_merge_cutoffs, fetch_live_cutoffs
+from data.event_sources import fetch_event_catalog
 from data.cutoff_quality import load_cutoff_snapshot
 from data.time_features import server_datetime, time_features, TIME_FEATURE_VERSION
 from config import Config
@@ -36,17 +37,34 @@ def _cache_metadata(force: bool = False):
 
     if force or not os.path.exists(events_path):
         print("缓存活动元数据...")
-        fetched = get_json_with_retry(f"{Bestdoriurl}/api/events/all.6.json")
-        if fetched:
-            save_json(fetched, events_path)
+        try:
+            with open(events_path, encoding='utf-8') as stream:
+                previous = json.load(stream)
+        except (OSError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        fetched = fetch_event_catalog(previous)
+        if fetched and (fetched == previous or save_json(fetched, events_path)):
             _event_data_cache = fetched
-            print(f"活动元数据已缓存到 {events_path}")
-        elif not os.path.isfile(events_path):
+        elif not previous:
             raise RuntimeError("无法获取活动元数据，且无本地缓存")
-    if force or not os.path.exists(chars_path):
+    # 角色所属乐队很少改变。已有完整缓存时，日程刷新无需等待 Bestdori。
+    refresh_characters = not os.path.exists(chars_path)
+    if force and not refresh_characters:
+        try:
+            with open(chars_path, encoding='utf-8') as stream:
+                characters = json.load(stream)
+            refresh_characters = any(
+                str(c['characterId']) not in characters
+                for event in (_event_data_cache or {}).values() for c in event.get('characters', [])
+            )
+        except (OSError, ValueError):
+            refresh_characters = True
+    if refresh_characters:
         print("缓存角色元数据...")
-        fetched = get_json_with_retry(f"{Bestdoriurl}/api/characters/main.3.json")
-        if fetched:
+        fetched = get_json_with_retry(f"{Bestdoriurl}/api/characters/main.3.json", max_retries=2, timeout=(3, 6))
+        if isinstance(fetched, dict) and fetched:
             save_json(fetched, chars_path)
             _char_data_cache = fetched
             print(f"角色元数据已缓存到 {chars_path}")
@@ -312,9 +330,11 @@ def download_cutoffs(
     tier_list: Optional[List[int]] = None,
     force: bool = False,
     max_workers: int = 1,
+    prefer_tracker: bool = False,
 ):
     """
     下载指定活动、服务器、档位的 cutoff 数据，保存到统一 raw_dir 目录。
+    在线服务启用 prefer_tracker 按优先级选取实测快照，离线数据集保留多源合并。
     如果文件已存在则跳过（断点续传）。
     """
     out_dir = config.raw_dir
@@ -345,7 +365,8 @@ def download_cutoffs(
 
     def download_one(task):
         server, eventId, tier, start_at, end_at, save_path = task
-        cutoffs, report = fetch_and_merge_cutoffs(
+        fetch = fetch_live_cutoffs if prefer_tracker else fetch_and_merge_cutoffs
+        cutoffs, report = fetch(
             server, eventId, tier,
             start_at=start_at,
             end_at=end_at,
@@ -371,9 +392,16 @@ def download_cutoffs(
                 existing_cutoffs = []
             if existing_cutoffs:
                 print(
-                    f"警告: 三源并集为空，保留已有非空数据 "
+                    f"警告: 档线为空，保留已有非空数据 "
                     f"server={server}, event={eventId}, tier={tier}"
                 )
+                return
+        if prefer_tracker and cutoffs and os.path.isfile(save_path):
+            try:
+                previous = load_cutoff_snapshot(out_dir, server, eventId, tier)
+            except (OSError, ValueError):
+                previous = []
+            if previous and previous[-1]["time"] > cutoffs[-1]["time"]:
                 return
         if not save_json(cutoffs, save_path):
             return
@@ -389,7 +417,7 @@ def download_cutoffs(
             for item in report["terminal_drop_filter"].values()
         )
         print(
-            f"三源合并完成 server={server}, event={eventId}, tier={tier}: "
+            f"档线获取完成 server={server}, event={eventId}, tier={tier}: "
             f"{source_counts}; 终点下降移除={terminal_drop_removed}; "
             f"StarFX异常移除={report['starfx_filter']['removed']}; "
             f"并集={len(cutoffs)}"

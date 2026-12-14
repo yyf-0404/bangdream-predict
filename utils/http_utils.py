@@ -6,11 +6,13 @@ import os
 import stat
 from tempfile import TemporaryDirectory
 
-def get_json_with_retry(url, max_retries=5):
+def get_json_with_retry(url, max_retries=5, *, timeout=30, allow_redirects=True):
     """带重试机制的 JSON 获取函数"""
     for i in range(max_retries):
         try:
-            response = requests.get(url, timeout=30)
+            response = requests.get(url, timeout=timeout, allow_redirects=allow_redirects)
+            if not allow_redirects and 300 <= response.status_code < 400:
+                return None
             response.raise_for_status()
             return response.json()
         except Exception as e:
